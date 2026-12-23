@@ -1,17 +1,91 @@
 // Ingests ACTIVE NAVAREA broadcast warnings from NGA MSI (public domain,
 // current) and keeps those relevant to maritime security. Unlike ASAM,
 // this feed is alive. Run: node scripts/fetch-navarea.mjs
+//
+// When the JSON API is down (NGA maintenance since Nov 2026), falls back to
+// NGA's own daily in-force memoranda (plain text, same five areas). If those
+// fail too, the existing snapshot and its date are kept: one dead source must
+// not block the other feeds.
 
-import { writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 const URL_ = "https://msi.nga.mil/api/publications/broadcast-warn?status=active&output=json";
 const HOSTILE =
   /attack|missile|drone|uav|usv|hostil|piracy|pirate|armed|seiz|hijack|mine danger|minefield|explos|jamming|gps interference|security threat|conflict|exclusion zone|avoid the area|warlike|firing|rocket|launching|gunnery|live fire|unexploded|ordnance|suspicious approach|military exercise|hazardous operations/i;
 
-const res = await fetch(URL_);
-if (!res.ok) throw new Error(`navwarn fetch failed ${res.status}`);
-const data = await res.json();
-const all = data["broadcast-warn"] ?? [];
+const OUT = new URL("../public/data/navarea.json", import.meta.url);
+const MEMO_BASE = "https://msi.nga.mil/apology_objects/DailyMem";
+// memo file -> [series name in the text, navArea code used by the API]
+const MEMOS = {
+  IV: ["NAVAREA IV", "4"],
+  XII: ["NAVAREA XII", "12"],
+  LAN: ["HYDROLANT", "A"],
+  PAC: ["HYDROPAC", "P"],
+  ARC: ["HYDROARC", "C"],
+};
+const MONTHS = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split(" ");
+
+const get = async (url) => {
+  const res = await fetch(url, { signal: AbortSignal.timeout(30000) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+};
+
+async function fromApi() {
+  const data = await (await get(URL_)).json();
+  if (!Array.isArray(data["broadcast-warn"])) throw new Error("unexpected JSON shape");
+  return { fetched: new Date().toISOString().slice(0, 10), all: data["broadcast-warn"] };
+}
+
+// Each memo: "<SERIES> IN FORCE AS OF 061440Z NOV 26.", a notice, then
+// warnings as a date line, an identifier line ("HYDROPAC 3155/26.") and text.
+function parseMemo(raw, [series, navArea]) {
+  const text = raw.replace(/\r/g, "");
+  const head = text.match(/^(.+?) IN FORCE AS OF (\d{2})\d{4}Z ([A-Z]{3}) (\d{2})\b/m);
+  const month = head ? MONTHS.indexOf(head[3]) + 1 : 0;
+  if (!head || head[1].trim() !== series || !month) throw new Error(`${series}: unrecognized memo`);
+  const asOf = `20${head[4]}-${String(month).padStart(2, "0")}-${head[2]}`;
+
+  const ID = new RegExp(`^(?:(\\d{6}Z [A-Z]{3}) (\\d{2})[ \\t]*\\n)?${series} (\\d+)/(\\d{2})(?:\\(\\d+\\))*\\.?[ \\t]*$`, "gm");
+  const ids = [...text.matchAll(ID)];
+  if (!ids.length) throw new Error(`${series}: no warning found in memo`);
+  const all = ids.map((m, i) => ({
+    navArea,
+    msgNumber: Number(m[3]),
+    msgYear: 2000 + Number(m[4]),
+    issueDate: m[1] ? `${m[1]} 20${m[2]}` : null,
+    text: text.slice(m.index + m[0].length, ids[i + 1]?.index).trim(),
+  }));
+  return { asOf, all };
+}
+
+async function fromMemos() {
+  const memos = await Promise.all(
+    Object.entries(MEMOS).map(async ([file, area]) =>
+      parseMemo(await (await get(`${MEMO_BASE}${file}.txt`)).text(), area),
+    ),
+  );
+  // date the snapshot by the oldest memo, never by today
+  return { fetched: memos.map((m) => m.asOf).sort()[0], all: memos.flatMap((m) => m.all) };
+}
+
+let snapshot = null;
+for (const [name, load] of [["API", fromApi], ["daily memoranda", fromMemos]]) {
+  try {
+    snapshot = await load();
+    console.log(`navarea: source = NGA ${name}, as of ${snapshot.fetched}`);
+    break;
+  } catch (e) {
+    console.log(`navarea: NGA ${name} unavailable (${e.message})`);
+  }
+}
+const previous = JSON.parse(readFileSync(OUT, "utf8")).fetched;
+if (!snapshot || snapshot.fetched < previous) {
+  // ::warning:: shows up on the GitHub Actions run page
+  console.log(`::warning::navarea: no newer NGA data, keeping the ${previous} snapshot`);
+  process.exit(0);
+}
+const { fetched, all } = snapshot;
 
 // positions quoted in warning texts, e.g. "12-34.56N 043-21.10E" or
 // "12-34N 043-21E" — enough to put each warning on the map
@@ -40,7 +114,7 @@ const kept = all
   .sort((a, b) => b.year - a.year || String(b.ref).localeCompare(String(a.ref)));
 
 writeFileSync(
-  new URL("../public/data/navarea.json", import.meta.url),
-  JSON.stringify({ fetched: new Date().toISOString().slice(0, 10), total: all.length, warnings: kept }),
+  OUT,
+  JSON.stringify({ fetched, total: all.length, warnings: kept }),
 );
 console.log(`navarea: ${kept.length} security-relevant of ${all.length} active warnings`);

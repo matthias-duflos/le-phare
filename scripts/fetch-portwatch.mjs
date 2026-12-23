@@ -25,14 +25,29 @@ const NAMES = {
   "Kerch Strait": "kerch",
 };
 
+// The public ArcGIS service has a shared per-minute quota and answers 429
+// ("Retry after 60 sec") when it is spent: wait it out before giving up.
+async function query(url, tries = 5) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+      const data = await res.json();
+      if (data.error) throw new Error(JSON.stringify(data.error));
+      return data;
+    } catch (e) {
+      if (attempt >= tries) throw e;
+      console.log(`portwatch attempt ${attempt}: ${e.message}, retrying in 65s`);
+      await new Promise((r) => setTimeout(r, 65000));
+    }
+  }
+}
+
 const inList = Object.keys(NAMES).map((n) => `'${n}'`).join(",");
 const rows = [];
 let offset = 0;
 for (;;) {
   const url = `${BASE}?where=portname IN (${inList}) AND date >= DATE '${SINCE}'&outFields=date,portname,n_total,n_tanker,n_container,n_cargo,n_dry_bulk,capacity&orderByFields=date&resultOffset=${offset}&resultRecordCount=2000&f=json`;
-  const res = await fetch(encodeURI(url));
-  const data = await res.json();
-  if (data.error) throw new Error(JSON.stringify(data.error));
+  const data = await query(encodeURI(url));
   rows.push(...data.features.map((f) => f.attributes));
   if (!data.exceededTransferLimit) break;
   offset += data.features.length;
