@@ -37,27 +37,40 @@ async function fromApi() {
   return { fetched: new Date().toISOString().slice(0, 10), all: data["broadcast-warn"] };
 }
 
-// Each memo: "<SERIES> IN FORCE AS OF 061440Z NOV 26.", a notice, then
+// Each memo: "<SERIES> IN FORCE AS OF 061440Z NOV 26." (the
+// year is sometimes missing), a notice, then
 // warnings as a date line, an identifier line ("HYDROPAC 3155/26.") and text.
 function parseMemo(raw, [series, navArea]) {
   const text = raw.replace(/\r/g, "");
-  const head = text.match(/^(.+?) IN FORCE AS OF (\d{2})\d{4}Z ([A-Z]{3}) (\d{2})\b/m);
+  const head = text.match(/^(.+?) IN FORCE AS OF (\d{2})\d{4}Z ([A-Z]{3})(?: (\d{2}))?\b/m);
   const month = head ? MONTHS.indexOf(head[3]) + 1 : 0;
   if (!head || head[1].trim() !== series || !month) {
     throw new Error(`${series}: unrecognized memo, ${raw.length} chars, starts ${JSON.stringify(raw.trim().slice(0, 160))}`);
   }
-  const asOf = `20${head[4]}-${String(month).padStart(2, "0")}-${head[2]}`;
+  const day = `${String(month).padStart(2, "0")}-${head[2]}`;
+  // no year given: the most recent such date (one day of clock slack)
+  const limit = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const thisYear = Number(limit.slice(0, 4));
+  const year = head[4] ? 2000 + Number(head[4]) : `${thisYear}-${day}` <= limit ? thisYear : thisYear - 1;
+  const asOf = `${year}-${day}`;
 
-  const ID = new RegExp(`^(?:(\\d{6}Z [A-Z]{3}) (\\d{2})[ \\t]*\\n)?${series} (\\d+)/(\\d{2})(?:\\(\\d+\\))*\\.?[ \\t]*$`, "gm");
+  // an identifier follows a date line or a blank line; anything else is a
+  // reference inside another warning ("CANCEL ... HYDROPAC 799/25.")
+  const ID = new RegExp(
+    `^(?:(\\d{6}Z [A-Z]{3})(?: (\\d{2}))?\\.?[ \\t]*\\n|(?<=\\n[ \\t]*\\n))${series} (\\d+)/(\\d{2})(?:\\(\\d+\\))*\\.?[ \\t]*$`,
+    "gm",
+  );
   const ids = [...text.matchAll(ID)];
   if (!ids.length) throw new Error(`${series}: no warning found in memo`);
   const all = ids.map((m, i) => ({
     navArea,
     msgNumber: Number(m[3]),
     msgYear: 2000 + Number(m[4]),
-    issueDate: m[1] ? `${m[1]} 20${m[2]}` : null,
+    issueDate: m[1] ? `${m[1]} 20${m[2] ?? m[4]}` : null,
     text: text.slice(m.index + m[0].length, ids[i + 1]?.index).trim(),
   }));
+  const lines = text.match(new RegExp(`^${series} \\d+/\\d+`, "gm")).length;
+  console.log(`navarea: ${series} memo as of ${asOf}, ${all.length} warnings (${lines} identifier-like lines)`);
   return { asOf, all };
 }
 
