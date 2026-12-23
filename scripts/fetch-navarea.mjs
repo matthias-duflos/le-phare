@@ -43,7 +43,9 @@ function parseMemo(raw, [series, navArea]) {
   const text = raw.replace(/\r/g, "");
   const head = text.match(/^(.+?) IN FORCE AS OF (\d{2})\d{4}Z ([A-Z]{3}) (\d{2})\b/m);
   const month = head ? MONTHS.indexOf(head[3]) + 1 : 0;
-  if (!head || head[1].trim() !== series || !month) throw new Error(`${series}: unrecognized memo`);
+  if (!head || head[1].trim() !== series || !month) {
+    throw new Error(`${series}: unrecognized memo, ${raw.length} chars, starts ${JSON.stringify(raw.trim().slice(0, 160))}`);
+  }
   const asOf = `20${head[4]}-${String(month).padStart(2, "0")}-${head[2]}`;
 
   const ID = new RegExp(`^(?:(\\d{6}Z [A-Z]{3}) (\\d{2})[ \\t]*\\n)?${series} (\\d+)/(\\d{2})(?:\\(\\d+\\))*\\.?[ \\t]*$`, "gm");
@@ -60,11 +62,14 @@ function parseMemo(raw, [series, navArea]) {
 }
 
 async function fromMemos() {
-  const memos = await Promise.all(
+  const results = await Promise.allSettled(
     Object.entries(MEMOS).map(async ([file, area]) =>
       parseMemo(await (await get(`${MEMO_BASE}${file}.txt`)).text(), area),
     ),
   );
+  const failed = results.filter((r) => r.status === "rejected");
+  if (failed.length) throw new Error(failed.map((r) => r.reason.message).join(" | "));
+  const memos = results.map((r) => r.value);
   // date the snapshot by the oldest memo, never by today
   return { fetched: memos.map((m) => m.asOf).sort()[0], all: memos.flatMap((m) => m.all) };
 }
